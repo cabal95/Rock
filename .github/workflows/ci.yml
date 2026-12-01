@@ -111,6 +111,41 @@ jobs:
               exit 1
           }
 
+      # Shows "x passed, y failed" per project on the run's summary page,
+      # with the failed tests and their messages below the table.
+      - name: Write test summary
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $rows = @()
+          $failures = @()
+
+          foreach ( $project in "Rock.Tests", "Rock.Blocks.Tests", "Rock.AI.Agent.Tests" ) {
+              $trx = "TestResults/$project.trx"
+              if ( -not ( Test-Path $trx ) ) {
+                  $rows += "| $project | | | | No results |"
+                  continue
+              }
+
+              $results = @( ( [xml]( Get-Content $trx -Raw ) ).TestRun.Results.UnitTestResult )
+              $failed = @( $results | Where-Object { $_.outcome -in "Failed", "Error", "Timeout", "Aborted" } )
+              $passed = @( $results | Where-Object { $_.outcome -eq "Passed" } ).Count
+              $skipped = $results.Count - $passed - $failed.Count
+              $rows += "| $project | $passed | $($failed.Count) | $skipped | $($results.Count) |"
+
+              foreach ( $result in $failed ) {
+                  $failures += "<details><summary>$project`: $($result.testName)</summary>`n`n``````text`n$($result.Output.ErrorInfo.Message)`n```````n</details>"
+              }
+          }
+
+          $summary = @( "### C# tests", "", "| Project | Passed | Failed | Skipped | Total |", "|---|---:|---:|---:|---:|" ) + $rows
+          if ( $failures.Count -gt 0 ) {
+              $summary += "", "#### Failed tests", ""
+              $summary += $failures | Select-Object -First 50
+          }
+
+          $summary | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
       - name: Upload test results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
@@ -146,9 +181,54 @@ jobs:
 
       - name: Run framework tests
         working-directory: Rock.JavaScript.Obsidian
-        run: npm test -- --ci --reporters=default --reporters=github-actions
+        run: npm test -- --ci --reporters=default --reporters=github-actions --json --outputFile=jest-results.json
 
       - name: Run block tests
         if: ${{ !cancelled() }}
         working-directory: Rock.JavaScript.Obsidian.Blocks
-        run: npm test -- --ci --reporters=default --reporters=github-actions
+        run: npm test -- --ci --reporters=default --reporters=github-actions --json --outputFile=jest-results.json
+
+      # Shows "x passed, y failed" per suite on the run's summary page, with
+      # the failed tests (and test files that could not run) below the table.
+      - name: Write test summary
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $rows = @()
+          $failures = @()
+          $suites = [ordered]@{ "Framework" = "Rock.JavaScript.Obsidian"; "Blocks" = "Rock.JavaScript.Obsidian.Blocks" }
+
+          foreach ( $name in $suites.Keys ) {
+              $file = "$($suites[$name])/jest-results.json"
+              if ( -not ( Test-Path $file ) ) {
+                  $rows += "| $name | | | | No results |"
+                  continue
+              }
+
+              $json = Get-Content $file -Raw | ConvertFrom-Json
+              $skipped = $json.numPendingTests + $json.numTodoTests
+              $rows += "| $name | $($json.numPassedTests) | $($json.numFailedTests) | $skipped | $($json.numTotalTests) |"
+
+              foreach ( $testFile in $json.testResults | Where-Object { $_.status -eq "failed" } ) {
+                  $path = [System.IO.Path]::GetRelativePath( $suites[$name], $testFile.name )
+                  $failedTests = @( $testFile.assertionResults | Where-Object { $_.status -eq "failed" } )
+
+                  if ( $failedTests.Count -eq 0 ) {
+                      $message = $testFile.message -replace "\x1b\[[0-9;]*m", ""
+                      $failures += "<details><summary>$name`: $path could not run</summary>`n`n``````text`n$message`n```````n</details>"
+                  }
+
+                  foreach ( $test in $failedTests ) {
+                      $message = ( $test.failureMessages -join "`n" ) -replace "\x1b\[[0-9;]*m", ""
+                      $failures += "<details><summary>$name`: $($test.fullName)</summary>`n`n``````text`n$message`n```````n</details>"
+                  }
+              }
+          }
+
+          $summary = @( "### Obsidian tests", "", "| Suite | Passed | Failed | Skipped | Total |", "|---|---:|---:|---:|---:|" ) + $rows
+          if ( $failures.Count -gt 0 ) {
+              $summary += "", "#### Failed tests", ""
+              $summary += $failures | Select-Object -First 50
+          }
+
+          $summary | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
