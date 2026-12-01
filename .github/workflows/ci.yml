@@ -1,0 +1,154 @@
+name: CI
+
+# Builds and tests develop. Replaces the AppVeyor build.
+#
+#   build-and-test  (Windows) Builds every project in Rock.sln except the
+#                   RockWeb Web Site project, then runs the C# unit tests.
+#                   RockWeb is left out on purpose: it is slow to precompile
+#                   and is covered by a separate full build.
+#   obsidian-tests  (Linux) Runs the Obsidian Jest tests. They are plain Node
+#                   and need neither Windows nor the C# build, so they run in
+#                   parallel.
+#
+# Only runs in public repositories: public Rock and public forks used to test
+# changes to this workflow. The private mirror receives develop through the
+# mirror sync and must not spend private Actions minutes on it.
+#
+# During the move from AppVeyor, both run side by side. AppVeyor still feeds
+# appveyor-relay.yml until the switch-over.
+
+on:
+  push:
+    branches:
+      - develop
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# No concurrency group on purpose: every push gets its own build, and builds
+# run side by side. A build takes over 20 minutes and develop gets pushes more
+# often than that, so cancelling or queueing would mean builds rarely finish,
+# or a failure lands on a batch of commits instead of the one that caused it.
+# Hosted runners are free for public repositories.
+
+jobs:
+  build-and-test:
+    name: Build and C# tests
+    if: ${{ !github.event.repository.private }}
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      # Gives the TypeScript build in the esproj projects more memory.
+      NODE_OPTIONS: --max-old-space-size=8192
+      NUGET_PACKAGES: ${{ github.workspace }}\.nuget\packages
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: '**/package-lock.json'
+
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@v3
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/*.esproj', 'Directory.Build.props', 'Directory.Build.targets', 'NuGet.config') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
+      # A solution filter of every project in Rock.sln except RockWeb. It is
+      # made from the solution on each run, so a project added to Rock.sln is
+      # built here without anyone having to remember to add it.
+      - name: Create solution filter without RockWeb
+        shell: pwsh
+        run: |
+          $projects = Select-String -Path Rock.sln -Pattern '^Project\("\{[^}]+\}"\) = "[^"]+", "([^"]+\.(cs|es)proj)"' |
+              ForEach-Object { $_.Matches[0].Groups[1].Value }
+
+          if ( $projects.Count -eq 0 ) {
+              throw "No projects found in Rock.sln."
+          }
+
+          @{ solution = @{ path = "Rock.sln"; projects = @( $projects ) } } |
+              ConvertTo-Json -Depth 3 |
+              Set-Content -Path ci.slnf -Encoding utf8
+
+          Write-Host "Building $($projects.Count) projects:"
+          $projects | ForEach-Object { Write-Host "  $_" }
+
+      - name: Build
+        run: msbuild ci.slnf -restore -m -p:Configuration=Release -verbosity:minimal -nologo
+
+      - name: Run C# tests
+        shell: pwsh
+        run: |
+          $failed = @()
+
+          foreach ( $project in "Rock.Tests", "Rock.Blocks.Tests", "Rock.AI.Agent.Tests" ) {
+              Write-Host "::group::$project"
+              dotnet test "$project/$project.csproj" --no-build -c Release `
+                  --logger "console;verbosity=normal" `
+                  --logger "trx;LogFileName=$project.trx" `
+                  --results-directory TestResults
+              if ( $LASTEXITCODE -ne 0 ) {
+                  $failed += $project
+              }
+              Write-Host "::endgroup::"
+          }
+
+          if ( $failed.Count -gt 0 ) {
+              Write-Host "::error::Tests failed in: $($failed -join ', ')"
+              exit 1
+          }
+
+      - name: Upload test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: csharp-test-results
+          path: TestResults/*.trx
+          if-no-files-found: ignore
+
+  obsidian-tests:
+    name: Obsidian tests
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            Rock.JavaScript.Obsidian/package-lock.json
+            Rock.JavaScript.Obsidian.Blocks/package-lock.json
+
+      # The block tests load the framework from Rock.JavaScript.Obsidian,
+      # including its node_modules, so both projects are installed.
+      - name: Install dependencies
+        run: |
+          npm ci --prefix Rock.JavaScript.Obsidian
+          npm ci --prefix Rock.JavaScript.Obsidian.Blocks
+
+      - name: Run framework tests
+        working-directory: Rock.JavaScript.Obsidian
+        run: npm test -- --ci --reporters=default --reporters=github-actions
+
+      - name: Run block tests
+        if: ${{ !cancelled() }}
+        working-directory: Rock.JavaScript.Obsidian.Blocks
+        run: npm test -- --ci --reporters=default --reporters=github-actions
